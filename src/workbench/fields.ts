@@ -1,4 +1,4 @@
-import { invalid, topics, type Context, type Evidence } from '../types.js';
+import { invalid, topics, type Context, type Evidence, type Leg } from '../types.js';
 import { connectorKinds, validatePolicy, type Policy } from '../language/policy.js';
 import type { Expected, Sample } from '../semantics/sample-metrics.js';
 import type { Actor } from './state.js';
@@ -62,6 +62,33 @@ function entity(value: unknown) {
     };
 }
 
+function legEntity(value: unknown): Leg {
+    const data = record(value);
+    const leg: Leg = {
+        id:id(data.id,'行程编号'),
+        aliases:list(data.aliases,'行程别名',8,word => text(word,'别名',24),1),
+    };
+    if (data.order !== undefined) {
+        leg.order = int(data.order,'行程次序',0,9999);
+    }
+    if (data.from !== undefined) {
+        leg.from = text(data.from,'区间起点',24);
+    }
+    if (data.to !== undefined) {
+        leg.to = text(data.to,'区间终点',24);
+    }
+    if (data.start !== undefined) {
+        leg.start = int(data.start,'区间起点坐标',0,100000);
+    }
+    if (data.end !== undefined) {
+        leg.end = int(data.end,'区间终点坐标',1,100000);
+    }
+    if (leg.start !== undefined && leg.end !== undefined && leg.end <= leg.start) {
+        invalid('leg_interval','行程区间终点坐标须晚于起点');
+    }
+    return leg;
+}
+
 export function context(value: unknown): Context {
     if (value === undefined) {
         return { travelers: [],legs: [] };
@@ -69,7 +96,7 @@ export function context(value: unknown): Context {
     const data = record(value);
     return {
         travelers:list(data.travelers ?? [],'旅客范围',6,entity),
-        legs:list(data.legs ?? [],'行程范围',6,entity),
+        legs:list(data.legs ?? [],'行程范围',6,legEntity),
     };
 }
 
@@ -142,8 +169,10 @@ export function revision(value: unknown): number {
 
 export function decision(value: unknown) {
     const key = text(value,'偏好编号',150);
-    if (!/^(quiet|window|aisle|adjacent|accessible|forward)\/(?:[A-Za-z0-9_-]{1,64}|\*)\/(?:[A-Za-z0-9_-]{1,64}|\*)$/u.test(key)) {
-        invalid('decision_key','偏好编号不符合主题、旅客及行程格式');
+    const slot = /^(quiet|window|aisle|adjacent|accessible|forward)\/(?:[A-Za-z0-9_-]{1,64}|\*)\/(?:[A-Za-z0-9_-]{1,64}|\*)$/u;
+    const relation = /^relation\/[A-Za-z0-9_-]{1,80}$/u;
+    if (!slot.test(key) && !relation.test(key)) {
+        invalid('decision_key','偏好编号不符合主题、旅客及行程格式，或不是有效的席位关系编号');
     }
     return key;
 }

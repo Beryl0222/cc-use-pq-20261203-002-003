@@ -5,10 +5,12 @@ import { effectiveTokens, quoted, split, type Clause } from '../language/clauses
 import type { Policy } from '../language/policy.js';
 import { inferSignal } from './cues.js';
 import { clauseScope, defaults, slotKey, targetIds, topicScope, type ScopeState } from './scopes.js';
+import { extractRelations } from './relations.js';
 
 interface Built {
     record: Candidate;
     replacement: boolean;
+    consumed?: boolean;
 }
 
 function find(kind: Finding['kind'], original: Normalized, token: Token): Finding {
@@ -20,7 +22,7 @@ function firstConnector(tokens: Token[], kind: string) {
 }
 
 function build(document: Normalized, clause: Clause, policy: Policy, scopes: ScopeState,
-    continued?: Token): { items: Built[]; nextCondition?: Token; nextScope: ScopeState; notices: Notice[] } {
+    continued?: Token, consumedTopics?: Set<string>): { items: Built[]; nextCondition?: Token; nextScope: ScopeState; notices: Notice[] } {
     const tokens = effectiveTokens(clause);
     const clauseText = source(document, clause);
     const topics = clause.tokens.filter((token): token is Extract<Token,{kind:'topic'}> => token.kind === 'topic');
@@ -45,6 +47,7 @@ function build(document: Normalized, clause: Clause, policy: Policy, scopes: Sco
         ];
         items.push({
             replacement,
+            consumed: consumedTopics?.has(clause.ordinal + ':' + topic.start + ':' + topic.end) || undefined,
             record: {
                 id: ['c',clause.ordinal,topic.start].join('-'),
                 topic: topic.term.topic,
@@ -80,6 +83,7 @@ export function interpret(original: string, policy: Policy, context: Context): A
     const document = normalize(original);
     const tokens = compile(policy,context).scan(document.text);
     const clauses = split(document.text,tokens);
+    const relations = extractRelations(document,tokens,clauses,context);
     const processed: Built[] = [];
     const notices: Notice[] = [];
     let scopes = defaults(context);
@@ -90,7 +94,7 @@ export function interpret(original: string, policy: Policy, context: Context): A
             scopes = defaults(context);
             pending = undefined;
         }
-        const result = build(document,clause,policy,scopes,pending);
+        const result = build(document,clause,policy,scopes,pending,relations.consumedTopicKeys);
         scopes = result.nextScope;
         pending = result.nextCondition;
         block = clause.block;
@@ -101,10 +105,17 @@ export function interpret(original: string, policy: Policy, context: Context): A
         notices.push({ code: 'condition_unbound', detail: '留言提到备选条件，但后面没有具体要求', evidence: source(document,pending) });
     }
     const decisions = decide(processed,context);
-    if (!decisions.length) {
+    if (!decisions.length && !relations.relations.length) {
         notices.push({ code: 'no_direct_preference', detail: '未找到能够直接交给订座人员的席位表达' });
     }
-    return { policyVersion: policy.version, candidates: processed.map(item => item.record), decisions, notices };
+    return {
+        policyVersion: policy.version,
+        candidates: processed.map(item => item.record),
+        decisions,
+        relations: relations.relations,
+        relationConflicts: relations.conflicts,
+        notices,
+    };
 }
 
 const weights = { flexible: 0, request: 1, strong: 2 };
@@ -143,7 +154,7 @@ function choose(group: Group, key: string): Decision {
 
 function decide(processed: Built[], context: Context): Decision[] {
     const groups = new Map<string,Group>();
-    for (const item of processed.filter(item => item.record.tier !== 'context')) {
+    for (const item of processed.filter(item => item.record.tier !== 'context' && !item.consumed)) {
         const value = item.record;
         for (const traveler of targetIds(context,value.travelers,'travelers')) {
             for (const leg of targetIds(context,value.legs,'legs')) {

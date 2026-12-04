@@ -166,6 +166,17 @@ export const routes: Route[] = [
         execute: ({state,ids}) => openReview(current(caseById(state.cases,ids[0]))),
     },
     {
+        method:'GET',pattern:/^\/cases\/([^/]+)\/relations$/,name:'read_relations',
+        execute: ({state,ids}) => {
+            const revision = current(caseById(state.cases,ids[0]));
+            return {
+                ...openReview(revision),
+                relations: revision.analysis.relations,
+                conflicts: revision.analysis.relationConflicts,
+            };
+        },
+    },
+    {
         method:'GET',pattern:/^\/cases\/([^/]+)\/handoffs\/([^/]+)$/,name:'read_handoff',
         execute: ({state,ids}) => caseById(state.cases,ids[0]).deliveries.find(item => item.id === ids[1])
             ?? absent('handoff_missing','找不到该交接版本'),

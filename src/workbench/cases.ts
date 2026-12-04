@@ -1,4 +1,4 @@
-import { absent, conflict, invalid, own, type Analysis, type Candidate, type Context, type Evidence, type Polarity } from '../types.js';
+import { absent, conflict, invalid, own, type Analysis, type Candidate, type Context, type Evidence, type Polarity, type Relation } from '../types.js';
 import { interpret } from '../semantics/interpret.js';
 import { validateEvidence } from '../language/normalization.js';
 import type { Policy } from '../language/policy.js';
@@ -40,12 +40,28 @@ export interface HandoffLine {
     reviewed: boolean;
 }
 
+/** 交接中的多人关系整体：成员名单与适用区间完整，订座人员据此决定行列。 */
+export interface HandoffRelation {
+    key: string;
+    id: string;
+    kind: Relation['kind'];
+    members: string[];
+    anchor?: string;
+    legs: string[];
+    interval: Relation['interval'];
+    strength: string;
+    evidence: Evidence[];
+    reviewed: boolean;
+}
+
 export interface Handoff {
     id: string;
     revision: number;
     policyVersion: string;
     reviewer: string;
     lines: HandoffLine[];
+    /** 多人席位关系，按完整成员组合与区间整体交接 */
+    relations: HandoffRelation[];
     dismissed: string[];
     nonBinding: boolean;
 }
@@ -84,12 +100,40 @@ interface ReviewInput {
     reason: string;
 }
 
+function reviewRelation(revision: Revision, relation: Relation, input: ReviewInput, actor: string) {
+    if (input.action === 'confirm') {
+        if (relation.reason === 'unresolved_members') {
+            invalid('relation_members_unresolved','该关系中的代称还没有确定具体成员，请先修改留言登记明确姓名');
+        }
+        if (input.candidate && input.candidate !== relation.id && input.candidate !== relation.key) {
+            invalid('review_basis','确认席位关系须选择该关系本身（关系编号或关系键）');
+        }
+        if (!input.evidence || !validateEvidence(revision.text,input.evidence)) {
+            invalid('review_basis','确认席位关系须提供可定位的原文依据');
+        }
+        const basis = input.evidence;
+        const coversExpression = basis.start <= relation.expression.start && basis.end >= relation.expression.end;
+        if (!coversExpression) {
+            invalid('unrelated_evidence','确认依据须覆盖该关系的席位表达（如“坐一起”“同排”“分开”）');
+        }
+    } else if (input.candidate || input.polarity || input.evidence) {
+        invalid('dismiss_basis','忽略该项时只保存处理理由');
+    }
+    const saved = { ...input, actor, revision: revision.number };
+    revision.reviews.push(saved);
+    return saved;
+}
+
 export function review(revision: Revision, input: ReviewInput, actor: string) {
     const decision = revision.analysis.decisions.find(item => item.key === input.key);
-    if (!decision) {
-        absent('decision_missing','当前版本没有这项判读');
+    const relation = decision ? undefined : revision.analysis.relations.find(item => item.key === input.key);
+    if (!decision && !relation) {
+        absent('decision_missing','当前版本没有这项判读或席位关系');
     }
-    const candidateIds = new Set([decision.primary,...decision.fallback,...decision.alternatives]
+    if (relation) {
+        return reviewRelation(revision, relation, input, actor);
+    }
+    const candidateIds = new Set([decision!.primary,...decision!.fallback,...decision!.alternatives]
         .flatMap(item => item ? [item.id] : []));
     if (input.action === 'confirm') {
         if (!input.candidate || !candidateIds.has(input.candidate) || !input.polarity || !input.evidence
@@ -118,9 +162,27 @@ function citations(candidate: Candidate): Evidence[] {
     return [...entries.values()].sort((a,b) => a.start - b.start || a.end - b.end);
 }
 
-function pending(revision: Revision) {
+function evidenceList(values: Evidence[]): Evidence[] {
+    const entries = new Map<string,Evidence>();
+    for (const evidence of values) {
+        entries.set(evidence.start + ':' + evidence.end + ':' + evidence.text,evidence);
+    }
+    return [...entries.values()].sort((a,b) => a.start - b.start || a.end - b.end);
+}
+
+export function pendingKeys(revision: Revision): string[] {
     const latest = new Map(revision.reviews.map(item => [item.key,item]));
-    return revision.analysis.decisions.filter(item => item.status === 'review' && !latest.has(item.key)).map(item => item.key);
+    const decisions = revision.analysis.decisions
+        .filter(item => item.status === 'review' && !latest.has(item.key))
+        .map(item => item.key);
+    const relations = revision.analysis.relations
+        .filter(item => item.status === 'review' && !latest.has(item.key))
+        .map(item => item.key);
+    return [...decisions, ...relations];
+}
+
+function pending(revision: Revision) {
+    return pendingKeys(revision);
 }
 
 export function openReview(revision: Revision) {
@@ -172,6 +234,43 @@ export function handoff(record: DeskCase, expected: number, id: string, actor: s
             reviewed: Boolean(previous),
         });
     }
+    const relations: HandoffRelation[] = [];
+    for (const relation of revision.analysis.relations) {
+        const previous = latest.get(relation.key);
+        if (previous?.action === 'dismiss') {
+            dismissed.push(relation.key);
+            continue;
+        }
+        if (relation.status === 'review' && !previous) {
+            conflict('review_pending','存在尚未确认的席位关系：' + relation.key);
+        }
+        if (relation.members.length < 2) {
+            conflict('relation_incomplete','席位关系缺少完整成员组合：' + relation.key);
+        }
+        relations.push({
+            key: relation.key,
+            id: relation.id,
+            kind: relation.kind,
+            members: relation.members,
+            ...(relation.anchor ? { anchor: relation.anchor } : {}),
+            legs: relation.legs,
+            interval: relation.interval,
+            strength: relation.strength,
+            evidence: previous?.evidence ? [previous.evidence] : evidenceList(relation.evidence),
+            reviewed: Boolean(previous),
+        });
+    }
+
+    // 交接前核对组合：两条区间重叠且互斥的关系若都被保留，不能当作已解决的整体交出。
+    const includedRelationKeys = new Set(relations.map(item => item.key));
+    for (const conflictItem of revision.analysis.relationConflicts) {
+        if (conflictItem.keys.every(key => includedRelationKeys.has(key))) {
+            conflict('relation_overlap',
+                '同一成员组合在重叠区间上仍有冲突关系（' + conflictItem.keys.join(' 与 ')
+                + '），请复核确认其中一组、忽略另一组，或修订留言缩短区间');
+        }
+    }
+
     const sides = new Map<string,Set<string>>();
     for (const line of lines.filter(item => item.polarity === 'favor' && ['window','aisle'].includes(item.topic))) {
         const slot = line.traveler + '/' + line.leg;
@@ -184,7 +283,7 @@ export function handoff(record: DeskCase, expected: number, id: string, actor: s
     }
     const result: Handoff = {
         id,revision:revision.number,policyVersion:revision.analysis.policyVersion,
-        reviewer:actor,lines,dismissed,nonBinding:true,
+        reviewer:actor,lines,relations,dismissed,nonBinding:true,
     };
     record.deliveries.push(result);
     return result;
